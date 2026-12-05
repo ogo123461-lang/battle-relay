@@ -102,8 +102,75 @@ const server = http.createServer((req, res) => {
     });
     return;
   }
+  if (parts[0] === 'api') return promoApi(req, res, parts.slice(1));
   res.writeHead(404); res.end();
 });
+
+// ---- промокоды: хранятся в памяти сервера ----
+const ADMIN_KEY = process.env.ADMIN_KEY || '';
+const codes = new Map(); // code -> { coins, max, used, disabled, players: Set }
+
+function json(res, status, obj) {
+  res.writeHead(status, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify(obj));
+}
+function readJson(req, cb) {
+  let size = 0; const chunks = [];
+  req.on('data', c => { size += c.length; if (size <= 4096) chunks.push(c); });
+  req.on('end', () => {
+    if (size > 4096) return cb(null);
+    try { cb(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')); } catch (e) { cb(null); }
+  });
+}
+function isAdmin(req) {
+  return ADMIN_KEY && req.headers['x-admin-key'] === ADMIN_KEY;
+}
+function promoApi(req, res, p) {
+  if (p[0] === 'admin') {
+    if (!isAdmin(req)) return json(res, 403, { ok: false, error: 'forbidden' });
+    if (req.method === 'GET' && p[1] === 'codes') {
+      const list = [...codes.entries()].map(([code, c]) => ({ code, coins: c.coins, max: c.max, used: c.used, disabled: c.disabled }));
+      return json(res, 200, { ok: true, codes: list });
+    }
+    if (req.method === 'POST' && p[1] === 'codes') {
+      return readJson(req, b => {
+        if (!b) return json(res, 400, { ok: false, error: 'bad json' });
+        const code = String(b.code || '').trim().toUpperCase();
+        const coins = Math.floor(Number(b.coins));
+        const max = Math.floor(Number(b.max));
+        if (!/^[A-Z0-9_-]{3,32}$/.test(code)) return json(res, 400, { ok: false, error: 'код: 3–32 символа A-Z, 0-9, _ -' });
+        if (!(coins > 0 && coins <= 1e9)) return json(res, 400, { ok: false, error: 'монеты: число больше 0' });
+        if (!(max > 0 && max <= 1e6)) return json(res, 400, { ok: false, error: 'лимит активаций: число больше 0' });
+        if (codes.has(code)) return json(res, 409, { ok: false, error: 'такой код уже есть' });
+        codes.set(code, { coins, max, used: 0, disabled: false, players: new Set() });
+        return json(res, 200, { ok: true });
+      });
+    }
+    if (req.method === 'POST' && p[1] === 'disable') {
+      return readJson(req, b => {
+        const c = b && codes.get(String(b.code || '').toUpperCase());
+        if (!c) return json(res, 404, { ok: false, error: 'нет такого кода' });
+        c.disabled = true;
+        return json(res, 200, { ok: true });
+      });
+    }
+    return json(res, 404, { ok: false });
+  }
+  if (req.method === 'POST' && p[0] === 'redeem') {
+    return readJson(req, b => {
+      if (!b || typeof b.player !== 'string' || b.player.length < 4 || b.player.length > 80) {
+        return json(res, 400, { ok: false, error: 'нет игрока' });
+      }
+      const c = codes.get(String(b.code || '').trim().toUpperCase());
+      if (!c || c.disabled) return json(res, 200, { ok: false, error: 'Неверный промокод' });
+      if (c.players.has(b.player)) return json(res, 200, { ok: false, error: 'Этот промокод уже активирован' });
+      if (c.used >= c.max) return json(res, 200, { ok: false, error: 'Лимит активаций исчерпан' });
+      c.used++; c.players.add(b.player);
+      return json(res, 200, { ok: true, coins: c.coins });
+    });
+  }
+  return json(res, 404, { ok: false });
+}
 
 server.on('upgrade', (req, socket) => {
   const u = new URL(req.url, 'http://x');
