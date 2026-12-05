@@ -82,10 +82,50 @@ const cors = {
   'Access-Control-Allow-Headers': '*',
 };
 
+// ===== 1. Вставить ПЕРЕД строкой: const server = http.createServer((req, res) => {
+
+// ---- проверка подписки на канал: сайт присылает initData из Telegram Mini App ----
+const BOT_TOKEN = process.env.BOT_TOKEN || '';
+const SUB_CHANNEL = '@Me3fyBattle';
+
+// проверяем подпись Telegram (алгоритм из документации Telegram Web Apps)
+function checkInitData(initData) {
+  const p = new URLSearchParams(initData);
+  const hash = p.get('hash');
+  if (!hash || !BOT_TOKEN) return null;
+  p.delete('hash');
+  const check = [...p.entries()].map(([k, v]) => k + '=' + v).sort().join('\n');
+  const secret = crypto.createHmac('sha256', 'WebAppData').update(BOT_TOKEN).digest();
+  const calc = crypto.createHmac('sha256', secret).update(check).digest('hex');
+  if (calc !== hash) return null;
+  if (Date.now() / 1000 - Number(p.get('auth_date') || 0) > 86400) return null; // старше суток
+  try { return JSON.parse(p.get('user')).id; } catch (e) { return null; }
+}
+
+async function subApi(req, res) {
+  if (req.method !== 'POST') { res.writeHead(404); return res.end(); }
+  readJson(req, async (body) => {
+    const uid = body && checkInitData(String(body.initData || ''));
+    if (!uid) return json(res, 403, { ok: false, error: 'bad_signature' });
+    try {
+      const r = await fetch('https://api.telegram.org/bot' + BOT_TOKEN +
+        '/getChatMember?chat_id=' + encodeURIComponent(SUB_CHANNEL) + '&user_id=' + uid);
+      const d = await r.json();
+      const st = d.ok && d.result ? d.result.status : '';
+      json(res, 200, { ok: true, subscribed: ['member', 'administrator', 'creator'].includes(st) });
+    } catch (e) {
+      json(res, 502, { ok: false, error: 'telegram_unavailable' });
+    }
+  });
+}
+
+
+
 const server = http.createServer((req, res) => {
   for (const [k, v] of Object.entries(cors)) res.setHeader(k, v);
   if (req.method === 'OPTIONS') { res.writeHead(204); return res.end(); }
   const parts = new URL(req.url, 'http://x').pathname.split('/').filter(Boolean);
+  if (parts[0] === 'sub') return subApi(req, res);
   if (req.method === 'GET' && parts.length === 0) { res.writeHead(200, { 'Content-Type': 'text/plain' }); return res.end('ok'); }
   if (req.method === 'POST' && parts.length === 1) {
     let size = 0; const chunks = [];
