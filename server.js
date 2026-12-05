@@ -162,8 +162,11 @@ function readJson(req, cb) {
     try { cb(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')); } catch (e) { cb(null); }
   });
 }
+const ADMIN_TG_IDS = (process.env.ADMIN_TG_IDS || '').split(',').map(s => s.trim()).filter(Boolean);
+
 function isAdmin(req) {
-  return ADMIN_KEY && req.headers['x-admin-key'] === ADMIN_KEY;
+  const uid = checkInitData(String(req.headers['x-init-data'] || ''));
+  return !!uid && ADMIN_TG_IDS.includes(String(uid));
 }
 function promoApi(req, res, p) {
   if (p[0] === 'admin') {
