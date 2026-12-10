@@ -159,6 +159,10 @@ const K_CODES = 'battle:codes';    // код -> JSON { coins, max }
 const K_USED = 'battle:used';      // код -> число активаций
 const K_OFF = 'battle:off';        // код -> "1", если выключен
 const K_RED = 'battle:redeemed';   // "КОД|игрок" -> "1", чтобы не активировать дважды
+const K_HOURLY = 'battle:hourly';  // почасовой код -> номер часа, когда он действует
+const K_HOURLY_CUR = 'battle:hourly:cur'; // текущий почасовой код (JSON)
+const HOUR_MS = 3600 * 1000;
+const HOUR_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
 
 // один запрос к Upstash REST API: команда в виде массива, например ["HGET", key, field]
 async function kv(cmd) {
@@ -229,9 +233,36 @@ async function feedApi(res) {
   }
 }
 
+// ---- почасовые коды: раз в час новый код с суммой 500–10000 (шаг 100), сумму видит только сервер ----
+function hourSlot() { return Math.floor(Date.now() / HOUR_MS); }
+function hourCode() {
+  let c = '';
+  for (let i = 0; i < 8; i++) c += HOUR_ALPHABET[crypto.randomInt(HOUR_ALPHABET.length)];
+  return c;
+}
+async function hourlyApi(res) {
+  try {
+    const slot = hourSlot();
+    const cur = await kv(['GET', K_HOURLY_CUR]);
+    let rec = cur ? JSON.parse(cur) : null;
+    if (!rec || rec.slot !== slot) {
+      const code = hourCode();
+      const coins = 500 + 100 * crypto.randomInt(0, 96);          // 500..10000
+      await kv(['HSETNX', K_CODES, code, JSON.stringify({ coins, max: 1000000 })]);
+      await kv(['HSET', K_HOURLY, code, String(slot)]);
+      rec = { slot, code, expiresAt: (slot + 1) * HOUR_MS };
+      await kv(['SET', K_HOURLY_CUR, JSON.stringify(rec)]);
+    }
+    return json(res, 200, { ok: true, code: rec.code, expiresAt: rec.expiresAt });
+  } catch (e) {
+    return json(res, 502, { ok: false, error: 'Нет связи с сервером кодов' });
+  }
+}
+
 async function promoApi(req, res, p) {
   try {
     if (req.method === 'GET' && p[0] === 'feed') return feedApi(res);
+    if (req.method === 'GET' && p[0] === 'hourly') return hourlyApi(res);
     if (p[0] === 'admin') {
       if (!isAdmin(req)) return json(res, 403, { ok: false, error: 'forbidden' });
       if (req.method === 'GET' && p[1] === 'codes') {
@@ -273,6 +304,8 @@ async function promoApi(req, res, p) {
       }
       const code = String(b.code || '').trim().toUpperCase();
       const raw = await kv(['HGET', K_CODES, code]);
+      const hs = await kv(['HGET', K_HOURLY, code]);
+      if (hs !== null && hs !== undefined && Number(hs) !== hourSlot()) return json(res, 200, { ok: false, error: 'Промокод истёк' });
       if (!raw || await kv(['HEXISTS', K_OFF, code])) return json(res, 200, { ok: false, error: 'Неверный промокод' });
       const d = JSON.parse(raw);
       const field = code + '|' + b.player;
